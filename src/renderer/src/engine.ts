@@ -6,12 +6,14 @@ import {
   api,
   get,
   patchMsg,
+  refreshProbe,
   refreshFiles,
   saveChat,
   set,
   setStatus,
   toast,
   uid,
+  why,
   type Msg
 } from './store'
 import { PART_NAMES } from './catArt'
@@ -24,6 +26,7 @@ const prWaiters = new Map<number, () => void>()
 export function startEvents(): () => void {
   let refresh: ReturnType<typeof setTimeout> | undefined
   return api.agent.onEvent((e: AgentEvent) => {
+    if (stopFlag) return
     const run = live.get(e.runId)
     if (!run) return
     const { room, msgId } = run
@@ -91,6 +94,7 @@ async function runTurn(
   try {
     res = await api.agent.run({
       runId,
+      provider: s.settings.provider,
       prompt,
       ...(images?.length ? { images } : {}),
       systemAppend: persona(bot, s.ws?.path ?? ''),
@@ -103,6 +107,7 @@ async function runTurn(
   } catch (e) {
     res = { text: '', error: (e as Error).message }
   }
+  if (stopFlag) res = { text: '', error: 'stopped' }
   live.delete(runId)
   currentRun = ''
   patchMsg(room, msg.id, (m) => ({
@@ -118,11 +123,36 @@ async function runTurn(
 
 let currentRun = ''
 
-async function say(bot: Bot, text: string): Promise<void> {
-  if (!text || get().settings.muted) return
-  setStatus(bot.id, 'speaking')
-  await speak(text, bot.voiceId)
-  setStatus(bot.id, 'idle')
+async function say(bot: Bot, text: string, room: string, msgId: string): Promise<void> {
+  if (stopFlag || !text || get().settings.muted) return
+  await speak(text, get().settings.useBotVoices ? bot.voiceId : '', false, { botId: bot.id, room, msgId })
+}
+
+// A local sound check uses the live playback path, without writing to chat history.
+export async function demoCrew(): Promise<void> {
+  const s = get()
+  if (s.checking || s.demo || Object.values(s.busy).some(Boolean)) return
+  const lines = [
+    'The faces are ready. Watch the light.',
+    'I’ll pass it to the next speaker.',
+    'Can you tell who’s talking with your eyes closed?',
+    'Try interrupting me halfway through this sentence.',
+    'That’s the whole crew. Your turn.'
+  ]
+  const crew = s.bots.filter(b => b.inCrew)
+  stopFlag = false
+  set({ busy: { ...s.busy, crew: true }, toast: '' })
+  try {
+    for (const [i, bot] of crew.entries()) {
+      if (stopFlag || get().settings.muted) break
+      const text = lines[i % lines.length]
+      const id = uid()
+      set({ demo: { id, role: 'bot', text, botId: bot.id, tools: [], asks: [] } })
+      await say(bot, text, 'crew', id)
+    }
+  } finally {
+    set(st => ({ demo: null, busy: { ...st.busy, crew: false } }))
+  }
 }
 
 // ------------------------------------------------------------ direct chat
@@ -131,14 +161,19 @@ async function sendDirect(bot: Bot, text: string, extra?: Extra): Promise<void> 
   const room = bot.id
   addMsg(room, { role: 'user', text, attachments: extra?.attachments })
   set((s) => ({ busy: { ...s.busy, [room]: true } }))
-  stopFlag = false
-  const res = await runTurn(room, bot, withFiles(text, extra), bot.sessionId, undefined, extra?.images)
-  if (res.sessionId && res.sessionId !== bot.sessionId) {
-    const bots = await api.bots.save({ ...bot, sessionId: res.sessionId })
-    set({ bots })
+  try {
+    const res = await runTurn(room, bot, withFiles(text, extra), bot.sessionId, undefined, extra?.images)
+    if (!res.error && res.sessionId && res.sessionId !== bot.sessionId) {
+      const current = get().bots.find(b => b.id === bot.id)
+      if (current) set({ bots: await api.bots.save({ ...current, sessionId: res.sessionId }) })
+    }
+    if (!res.error) await say(bot, res.text, room, res.msg.id)
+  } catch (e) {
+    toast(why(e))
+  } finally {
+    set(s => ({ busy: { ...s.busy, [room]: false } }))
   }
-  set((s) => ({ busy: { ...s.busy, [room]: false } }))
-  if (!stopFlag) await say(bot, res.text)
+
 }
 
 // ------------------------------------------------------------- the swarm
@@ -183,7 +218,7 @@ async function swarm(said: string, extra?: Extra): Promise<void> {
     toast('Nobody is in the crew. Turn a bot on in the left rail.')
     return
   }
-  const git = s.settings.swarm
+  const git = s.settings.swarm && (s.settings.provider !== 'codex' || s.settings.codexWrite)
   const from = (s.msgs.crew ?? []).length
   addMsg('crew', { role: 'user', text: said, attachments: extra?.attachments })
   const task = withFiles(said, extra)
@@ -193,7 +228,6 @@ async function swarm(said: string, extra?: Extra): Promise<void> {
     busy: { ...st.busy, crew: true },
     swarm: { task, running: true, git, order: crew.map((b) => b.id), current: 0, round: 1, rounds, turn: 0, from }
   }))
-  stopFlag = false
   const stamp = Date.now().toString(36).slice(-4)
   const done = new Set<string>()
   let turn = 0
@@ -216,10 +250,24 @@ async function swarm(said: string, extra?: Extra): Promise<void> {
           addMsg('crew', { role: 'note', text: `Git turn could not start: ${(e as Error).message}` })
         }
       }
+      if (stopFlag) {
+        if (begin) await api.git.cancelTurn(branch, begin.base).catch(e => toast(why(e)))
+        break outer
+      }
       const last = round === rounds && i === crew.length - 1
       const res = await runTurn('crew', bot, turnPrompt(bot, crew, task, from, begin ? branch : null, turn, last), undefined, turn, images)
       images = undefined // the first bot up sees the pictures; the rest read its words and the files
 
+      if (stopFlag || res.error) {
+        if (begin) {
+          try {
+            await api.git.cancelTurn(branch, begin.base)
+          } catch (e) {
+            addMsg('crew', { role: 'note', text: `Could not restore the original branch: ${why(e)}` })
+          }
+        }
+        break outer
+      }
       if (begin) {
         try {
           const first = res.text.replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s/)[0] ?? ''
@@ -247,8 +295,7 @@ async function swarm(said: string, extra?: Extra): Promise<void> {
         }
       }
       if (stopFlag) break outer
-      crew.forEach((b, j) => setStatus(b.id, j === i ? 'speaking' : 'waiting'))
-      await say(bot, res.text)
+      await say(bot, res.text, 'crew', res.msg.id)
 
       if (/^\s*DONE\.?\s*$/im.test(res.text)) done.add(bot.id)
       else done.clear()
@@ -277,33 +324,57 @@ export function withFiles(text: string, extra?: Extra): string {
 }
 
 /** Sends what the person typed or said to a room: the crew, or one bot. */
-export function send(text: string, room = get().room, extra?: Extra): void {
+export async function send(text: string, room = get().room, extra?: Extra): Promise<boolean> {
   text = text.trim()
-  if (!text && !extra?.attachments.length) return
   const s = get()
-  if (!s.auth.loggedIn) {
-    toast('Connect to Claude first.')
-    return
+  if ((!text && !extra?.attachments.length) || s.checking) return false
+  if (s.demo || Object.entries(s.busy).some(([id, active]) => active && id !== room)) {
+    toast('Stop the active conversation before starting another.')
+    return false
   }
-  if (room === 'crew') {
-    // While the crew is working, a message is heard by the next bot up.
-    if (s.busy.crew) addMsg('crew', { role: 'user', text: withFiles(text, extra), attachments: extra?.attachments })
-    else void swarm(text, extra)
-    return
+  if (s.busy[room]) {
+    if (stopFlag) return false
+    if (room !== 'crew') {
+      toast('This bot is still working.')
+      return false
+    }
+    addMsg('crew', { role: 'user', text: withFiles(text, extra), attachments: extra?.attachments })
+    return true
   }
-  const bot = s.bots.find((b) => b.id === room)
-  if (!bot) return
-  if (s.busy[bot.id]) {
-    toast(`${bot.name} is still working.`)
-    return
+  const bot = s.bots.find(b => room === 'crew' ? b.inCrew : b.id === room)
+  if (!bot) {
+    toast('Choose a bot in the left rail first.')
+    return false
   }
-  void sendDirect(bot, text, extra)
+  stopFlag = false
+  stopSpeaking()
+  set({ checking: true, accessError: '', toast: '' })
+  try {
+    await api.agent.check(s.settings.provider, bot.model || s.settings.defaultModel)
+    if (stopFlag) return false
+    if (s.settings.provider === 'claude' && !s.probe) await refreshProbe()
+    if (stopFlag) return false
+    if (get().ws?.path !== s.ws?.path || get().settings.provider !== s.settings.provider) {
+      throw new Error('Workspace or provider changed. Please send again.')
+    }
+  } catch (e) {
+    if (!stopFlag) set({ accessError: why(e) })
+    return false
+  } finally {
+    set({ checking: false })
+  }
+  if (room === 'crew') void swarm(text, extra)
+  else void sendDirect(bot, text, extra)
+  return true
 }
 
 export function stop(): void {
   stopFlag = true
+  mic.stop()
   stopSpeaking()
   if (currentRun) void api.agent.stop(currentRun)
+  if (get().checking) void api.agent.stop('access-check')
+  toast('Interrupted. No more turns will start.')
   for (const r of prWaiters.values()) r()
   prWaiters.clear()
 }
@@ -333,12 +404,20 @@ export function answer(room: string, msgId: string, askId: string, decision: 'al
 
 /** Mic on: one message, or hands-free back and forth when auto-voice is on. */
 export function toggleMic(room = get().room): void {
+  if (get().speaker) {
+    stop()
+    return
+  }
   if (mic.on) {
     mic.stop()
     return
   }
   void mic.start((text) => {
-    send(text, room)
+    if (/^(stop|stop talking|quiet|cancel)[.!?]*$/i.test(text.trim()) && Object.values(get().busy).some(Boolean)) {
+      stop()
+      return
+    }
+    void send(text, room)
     if (!get().settings.autoVoice) mic.stop()
-  })
+  }, false, stop)
 }

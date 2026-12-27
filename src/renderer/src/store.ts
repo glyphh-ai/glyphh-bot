@@ -1,3 +1,4 @@
+import { localVoices, voiceDefaults } from '../../shared/voice'
 import { create } from 'zustand'
 import {
   BUILTIN_LAYOUTS,
@@ -115,6 +116,10 @@ export type Modal =
 
 interface State {
   ready: boolean
+  speaker: { botId: string; room: string; msgId: string } | null
+  demo: Msg | null
+  checking: boolean
+  accessError: string
   auth: AuthStatus
   authLog: string[]
   loggingIn: boolean
@@ -168,11 +173,17 @@ interface State {
 
 export const useStore = create<State>(() => ({
   ready: false,
+  speaker: null,
+  demo: null,
+  checking: false,
+  accessError: '',
   auth: { loggedIn: false },
   authLog: [],
   loggingIn: false,
   bots: [],
   settings: {
+    provider: 'claude',
+    codexWrite: false,
     defaultModel: '',
     permissionMode: 'acceptEdits',
     autoVoice: false,
@@ -181,14 +192,15 @@ export const useStore = create<State>(() => ({
     rounds: 2,
     autoMergePRs: true,
     pushPRs: false,
-    ttsModel: 'eleven_flash_v2_5',
+    ...voiceDefaults,
     claudePath: '',
-    elevenKeySource: 'none',
+    voice: { paths: { python: '', library: '', model: '' }, canListen: false, canSpeak: false },
+    codexFound: '',
     claudeFound: ''
   },
   probe: null,
   probing: false,
-  voices: [],
+  voices: localVoices,
   ws: null,
   tree: [],
   prs: [],
@@ -265,8 +277,20 @@ export function setStatus(botId: string, st: BotStatus): void {
 }
 
 export async function setSettings(patch: Parameters<GlyphhBotApi['settings']['set']>[0]): Promise<void> {
+  if (patch.provider || patch.claudePath !== undefined || patch.codexWrite !== undefined) {
+    if (get().checking || Object.values(get().busy).some(Boolean)) {
+      toast('Wait until the current task finishes to change providers.')
+      return
+    }
+    set({ accessError: '' })
+  }
   set((s) => ({ settings: { ...s.settings, ...patch } }))
   set({ settings: await api.settings.set(patch) })
+  if (patch.provider === 'claude' || patch.claudePath !== undefined) {
+    const auth = await api.auth.status()
+    set({ auth })
+    set({ probe: null })
+  }
 }
 
 export async function refreshFiles(): Promise<void> {
@@ -306,9 +330,11 @@ export function browse(url: string): void {
 export async function refreshProbe(force = false): Promise<void> {
   set({ probing: true })
   try {
+    if (force) await api.agent.check('claude')
     set({ probe: await api.claude.probe(force) })
   } catch (e) {
-    toast(`Could not read your Claude connectors: ${why(e)}`)
+    if (force) set({ accessError: why(e) })
+    else throw e
   } finally {
     set({ probing: false })
   }
@@ -409,7 +435,7 @@ export function saveChat(room: string): void {
 
 /** Start a fresh chat in a room (the old one stays in Recents). */
 export async function newChat(room = get().room): Promise<void> {
-  if (get().busy[room]) {
+  if (get().checking || get().busy[room]) {
     toast('Wait for this chat to finish, or stop it first.')
     return
   }
@@ -429,7 +455,7 @@ export async function reopenRecent(r: Recent): Promise<void> {
     toast('That bot was deleted, so its chat cannot be reopened.')
     return
   }
-  if (s.busy[r.room]) {
+  if (s.checking || s.busy[r.room]) {
     toast('That room is busy. Stop it first.')
     return
   }
@@ -521,10 +547,10 @@ export async function removeApp(app: WebApp): Promise<void> {
 }
 
 export async function boot(): Promise<void> {
-  const [auth, bots, settings, ws, layouts, current] = await Promise.all([
-    api.auth.status(),
+  const settings = await api.settings.get()
+  const [auth, bots, ws, layouts, current] = await Promise.all([
+    settings.provider === 'claude' ? api.auth.status() : { loggedIn: false },
     api.bots.list(),
-    api.settings.get(),
     api.ws.current(),
     api.layouts.list(),
     api.layouts.current()
@@ -541,27 +567,4 @@ export async function boot(): Promise<void> {
   // A new window an app's panel sent out (outside the app's prefixes) opens in the Browser.
   api.onBrowserOpen((url) => browse(url))
   void refreshFiles()
-  if (settings.elevenKeySource !== 'none') {
-    api.voice
-      .voices()
-      .then(async (voices) => {
-        set({ voices })
-        // A bot whose voice this ElevenLabs account does not have gets one that fits.
-        const used = new Set(get().bots.map((b) => b.voiceId))
-        for (const b of get().bots) {
-          if (!voices.length || voices.some((v) => v.id === b.voiceId)) continue
-          const want = b.pronouns.startsWith('he') ? /\bmale/ : b.pronouns.startsWith('she') ? /female/ : /neutral/
-          const free = voices.filter((v) => !used.has(v.id))
-          const pool = free.length ? free : voices
-          const v =
-            pool.find((x) => want.test(x.desc) && /young/.test(x.desc)) ??
-            pool.find((x) => want.test(x.desc)) ??
-            pool[0]!
-          used.add(v.id)
-          set({ bots: await api.bots.save({ ...b, voiceId: v.id, voiceName: v.name }) })
-        }
-      })
-      .catch((e: Error) => toast(why(e)))
-  }
-  if (auth.loggedIn) void refreshProbe()
 }

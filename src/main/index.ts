@@ -6,13 +6,13 @@ import {
   dialog,
   ipcMain,
   session,
-  shell,
-  systemPreferences
+  shell
 } from 'electron'
 import { normalizeCurrent, removeLayout, saveLayout, type Layout, type SavedLayout } from '../shared/layouts'
 import { normalizeLook, type Bot, type PermissionDecision, type RunParams, type Settings, type SettingsView, type Voice } from '../shared/types'
 import { normalizeRecents, removeRecent, setArchivedRecent, setPinnedRecent, upsertRecent, type Recent } from '../shared/recents'
 import { decide, makeApp, partitionOf, removeApp, upsertApp, type AppInput, type WebApp } from '../shared/apps'
+import { checkAccess, runCodex, stopCodex } from './providers'
 import * as claude from './claude'
 import { appIcon, connectorIcon } from './icons'
 import * as terminal from './terminal'
@@ -25,7 +25,8 @@ let win: BrowserWindow | null = null
 function settingsView(): SettingsView {
   return {
     ...load().settings,
-    elevenKeySource: voice.keySource(),
+    voice: voice.voiceStatus(load().voicePaths),
+    codexFound: claude.findCli('codex'),
     claudeFound: claude.findClaude()
   }
 }
@@ -101,8 +102,42 @@ app.whenReady().then(() => {
   )
   handle('claude:icon', (domain: string) => connectorIcon(domain))
 
-  handle('agent:run', (p: RunParams) => claude.run(win!.webContents, p))
-  handle('agent:stop', (runId: string) => claude.stop(runId))
+  let checked: Settings['provider'] | undefined
+  let checking: AbortController | undefined
+  const check = async (provider: Settings['provider'], model?: string, signal?: AbortSignal): Promise<void> => {
+    if (provider !== load().settings.provider) throw new Error('Provider changed. Please retry.')
+    const bin = provider === 'claude' ? claude.findClaude() : claude.findCli('codex')
+    if (provider === 'claude') {
+      const auth = await claude.authStatus()
+      if (!auth.loggedIn) throw new Error(auth.error || 'Sign in to Claude Code or choose Codex CLI in Settings.')
+    }
+    signal?.throwIfAborted()
+    await checkAccess(provider, bin, claude.env(), model, signal)
+    signal?.throwIfAborted()
+    checked = provider
+  }
+  handle('agent:check', async (provider: Settings['provider'], model?: string) => {
+    if (checking) throw new Error('An access check is already running.')
+    checking = new AbortController()
+    try {
+      await check(provider, model, checking.signal)
+    } finally {
+      checking = undefined
+    }
+  })
+  handle('agent:run', (p: RunParams) => {
+    const settings = load().settings
+    if (p.provider !== checked || p.provider !== settings.provider) throw new Error('Provider changed. Please retry.')
+    const wc = win!.webContents
+    if (p.provider === 'claude') return claude.run(wc, p)
+    return runCodex(claude.findCli('codex'), claude.env(), p, settings.codexWrite,
+      e => { if (!wc.isDestroyed()) wc.send('agent:event', e) })
+  })
+  handle('agent:stop', (runId: string) => {
+    if (runId === 'access-check') return checking?.abort()
+    claude.stop(runId)
+    stopCodex(runId)
+  })
   handle('agent:permission', (id: string, d: PermissionDecision) => claude.answerPermission(id, d))
 
   handle('bots:list', () => load().bots)
@@ -115,24 +150,42 @@ app.whenReady().then(() => {
     }).bots
   })
   handle('bots:remove', (id: string) => update((d) => (d.bots = d.bots.filter((b) => b.id !== id))).bots)
-  handle('bots:generate', (prompt: string, voices: Voice[]) => claude.generateBot(prompt, voices))
+  handle('bots:generate', async (prompt: string, voices: Voice[]) => {
+    const { provider } = load().settings
+    await check(provider, 'haiku')
+    if (provider === 'claude') return claude.generateBot(prompt, voices)
+    return claude.generateBot(prompt, voices, async (systemAppend, prompt) => {
+      const result = await runCodex(claude.findCli('codex'), claude.env(), {
+        provider, runId: 'generate', systemAppend, prompt, cwd: '', model: '', permissionMode: 'plan', connectors: []
+      }, false, () => {}, true)
+      if (result.error) throw new Error(result.error)
+      return result.text
+    })
+  })
 
   handle('settings:get', () => settingsView())
   handle('settings:set', (patch: Partial<Settings>) => {
+    if (patch.provider || patch.claudePath !== undefined) checked = undefined
     update((d) => (d.settings = { ...d.settings, ...patch }))
     return settingsView()
   })
-  handle('settings:setElevenKey', (key: string) => {
-    update((d) => (d.elevenKey = key.trim()))
+  handle('voice:choose', async (field: keyof SettingsView['voice']['paths'] | 'reset') => {
+    if (field === 'reset') {
+      update(d => { d.voicePaths = {} })
+      voice.voiceStatus({}, true)
+    } else if (field === 'python' || field === 'library' || field === 'model') {
+      const titles = { python: 'Choose a trusted Python with faster-whisper', library: 'Choose libespeak-ng', model: 'Choose a local faster-whisper model folder' }
+      const result = await dialog.showOpenDialog(win!, {
+        title: titles[field], properties: [field === 'model' ? 'openDirectory' : 'openFile', 'showHiddenFiles']
+      })
+      if (!result.canceled && result.filePaths[0]) update(d => { d.voicePaths[field] = result.filePaths[0] })
+    }
     return settingsView()
   })
-
-  handle('voice:tts', (text: string, voiceId: string) => voice.tts(text, voiceId))
-  handle('voice:stt', async (audio: Uint8Array, mime: string) => {
-    if (process.platform === 'darwin') await systemPreferences.askForMediaAccess('microphone')
-    return voice.stt(audio, mime)
-  })
-  handle('voice:voices', () => voice.voices())
+  handle('voice:tts', (text: string, voiceId: string) =>
+    voice.tts(load().settings, voice.voiceStatus(load().voicePaths).paths, text, voiceId))
+  handle('voice:stt', (samples: Float32Array) =>
+    voice.stt(load().settings, voice.voiceStatus(load().voicePaths).paths, samples))
 
   handle('ws:current', () => ws.current())
   handle('ws:create', (name: string) => ws.create(name))
@@ -179,6 +232,7 @@ app.whenReady().then(() => {
     update((d) => (d.layout = normalizeCurrent(l)))
   })
 
+  handle('git:cancelTurn', ws.cancelTurn)
   handle('git:beginTurn', (branch: string) => ws.beginTurn(branch))
   handle('git:endTurn', (p: Parameters<typeof ws.endTurn>[0]) => ws.endTurn(p))
   handle('git:merge', (id: number) => ws.merge(id))
@@ -261,6 +315,7 @@ function appOf(contents: Electron.WebContents): WebApp | null {
 }
 
 app.on('before-quit', () => {
+  stopCodex()
   claude.stopAll()
   terminal.killAll()
 })

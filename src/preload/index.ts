@@ -22,6 +22,7 @@ const api: GlyphhBotApi = {
   },
   claude: { probe: call('claude:probe'), icon: call('claude:icon') },
   agent: {
+    check: call('agent:check'),
     run: call('agent:run'),
     stop: call('agent:stop'),
     permission: call('agent:permission'),
@@ -35,13 +36,12 @@ const api: GlyphhBotApi = {
   },
   settings: {
     get: call('settings:get'),
-    set: call('settings:set'),
-    setElevenKey: call('settings:setElevenKey')
+    set: call('settings:set')
   },
   voice: {
     tts: call('voice:tts'),
     stt: call('voice:stt'),
-    voices: call('voice:voices')
+    choose: call('voice:choose')
   },
   ws: {
     current: call('ws:current'),
@@ -70,6 +70,7 @@ const api: GlyphhBotApi = {
     remove: call('recents:remove')
   },
   git: {
+    cancelTurn: call('git:cancelTurn'),
     beginTurn: call('git:beginTurn'),
     endTurn: call('git:endTurn'),
     merge: call('git:merge'),

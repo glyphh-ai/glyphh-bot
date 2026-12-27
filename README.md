@@ -1,6 +1,6 @@
 # Glyphh Bot
 
-A desktop app for a crew of Claude bots. Each bot is Spike, the Glyphh cat, in its own look, voice, personality and job. They talk out loud, take turns and build things in a folder on your Mac. The chat is the center; panels (files, editor, diff, browser, terminal, your web apps, a bot's own chat) open beside it only when you open them.
+A desktop app for a crew of Claude Code or Codex CLI bots. Each bot is Spike, the Glyphh cat, in its own look, voice, personality and job. They talk out loud, take turns and build things in a folder on your Mac. The chat is the center; panels (files, editor, diff, browser, terminal, your web apps, a bot's own chat) open beside it only when you open them.
 
 ![The crew room](docs/1-main.png)
 
@@ -61,12 +61,23 @@ npm install
 npm start
 ```
 
-- **Claude**: the app uses your own Claude Code login (`claude auth login`). It asks you to connect if you are not signed in, and the Connections tab shows the account and its connectors.
-- **Voice**: bots speak and listen through ElevenLabs. Put your key in Settings (on Chris's Mac it falls back to the key in `glyphh/server/.env`).
+- **Provider** — Choose Claude Code (the default) or Codex CLI in Settings → AI provider. You can also choose Codex on the Claude sign-in screen. Both use the corresponding installed CLI and its existing login. Switching providers starts a fresh conversation with the new provider. The chat history remains visible.
+- **Access check** — Before a new direct message, Crew task or bot generation, Glyphh Bot sends a fixed request for “OK” from a temporary folder. This can count toward usage. If the check fails, your draft stays in the composer and no turn or branch starts. A failed turn stops the Crew before the next bot and skips publication. The app never switches providers automatically.
+- **Claude Code** — Refresh Connections to check access and load Claude models and connectors. These also load after the first successful access check for chat.
+- **Codex CLI** — Uses `codex exec` on PATH with the CLI default model and `--ignore-user-config`. The app uses the CLI login without importing Claude connectors or permission modes. Read only is the default and keeps Crew in discussion mode. Choose Workspace write to allow edits and Swarm. Codex runs commands within the selected sandbox without interactive approval.
+- **Local voice** — Open Settings → Local voice for speech speed, pitch, voice, language, microphone sensitivity and pause length. Preview plays a sample. Test mic shows one transcript locally. In chat, the microphone sends the transcript to the selected AI provider. Audio stays on your Mac. Each bot can use its own voice or follow the app default.
 - **Bots**: left rail. Click one to talk to it in the chat, or open its own chat as a panel from the top bar's ⋮ menu or ⌘K.
 - **The Crew**: the main chat. With Swarm on, each bot takes a turn on its own git branch and opens a pull request; the strip on top shows whose turn it is and how each turn's PR went. With it off they just talk it over.
 - **Top bar**: Recents, Home (⌘K), the Files, Browser, Terminal, Editor and Diff buttons (click again to close), and ⋮ for the other panels and the bots.
-- Projects live in `~/Glyphh Bot/`. Bots, layouts, recent chats, settings and your key are stored in `~/Library/Application Support/Glyphh Bot/glyphh-bot.json`, never in this repo. Attached files go into the project's `attachments/`.
+- Projects live in `~/Glyphh Bot/`. Bots, layouts, recent chats and settings are stored in `~/Library/Application Support/Glyphh Bot/glyphh-bot.json`, never in this repo. Attached files go into the project's `attachments/`.
+
+Select **Voice demo** in The Crew to hear the lineup. Press **Escape** or **Stop** to end the sequence. [Demo, listening test and interruption checks](docs/crew/README.md)
+
+## Local voice files
+
+Glyphh Bot uses the existing [faster-whisper](https://github.com/SYSTRAN/faster-whisper) Python environment and [eSpeak NG](https://github.com/espeak-ng/espeak-ng) library. It checks local uv environments and caches, including the [English small model](https://huggingface.co/Systran/faster-whisper-small.en) in the Hugging Face cache. It never downloads speech software or models. Clearing those caches can remove the files.
+
+If detection misses your files, open **Settings → Local voice → Local files**. Choose a trusted Python executable with faster-whisper, a local CTranslate2 model folder containing `config.json`, `model.bin` and `tokenizer.json`, and a trusted `libespeak-ng.dylib` with `espeak-ng-data` beside it. Use a multilingual Whisper model for language auto-detection. The included voice choices are English eSpeak NG variants. Text chat also works without voice files.
 
 ## Check it
 

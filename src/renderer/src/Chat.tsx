@@ -10,9 +10,10 @@
 import 'katex/dist/katex.min.css'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Attachment, Bot, PermissionMode, PR } from '../../shared/types'
+import { identity } from './identity'
 import { Cat } from './Cat'
 import { changedFiles, fileKind, fileSize, isImageName, toolSummary } from './chatBits'
-import { answer, decidePr, send, stop, toggleMic } from './engine'
+import { answer, decidePr, demoCrew, send, stop, toggleMic } from './engine'
 import { Reactor } from './Hud'
 import { diffHtml, extFor, imageSrc, md, monacoLang } from './md'
 import { Icon, ICON } from './Menu'
@@ -391,7 +392,7 @@ function PrCard({ pr }: { pr: PR }): JSX.Element {
 // ----------------------------------------------------------------- bubble
 
 function Bubble({ m, room, bot }: { m: Msg; room: string; bot?: Bot }): JSX.Element {
-  const status = useStore((s) => (bot ? s.status[bot.id] : undefined))
+  const speaking = useStore(s => s.speaker?.room === room && s.speaker.msgId === m.id)
   if (m.role === 'note') return <div className="note">{m.text}</div>
   if (m.role === 'user') {
     return (
@@ -401,15 +402,15 @@ function Bubble({ m, room, bot }: { m: Msg; room: string; bot?: Bot }): JSX.Elem
       </div>
     )
   }
-  const speaking = status === 'speaking'
   return (
-    <div className={`msg bot-msg ${m.streaming ? 'live' : ''}`}>
+    <div style={identity(m.botId ?? '')} className={`msg bot-msg ${m.streaming ? 'live' : ''} ${speaking ? 'on-air' : ''}`}>
       <div className={`face ${speaking ? 'speaking' : ''}`}>
-        {bot && <Cat look={bot.look} size={42} speaking={speaking && !m.streaming} busy={m.streaming} />}
+        {bot && <Cat look={bot.look} size={48} speaking={speaking} busy={m.streaming} />}
       </div>
       <div className="body">
         <div className="who">
           {bot?.name ?? 'Bot'}
+          {speaking && <span className="speaking-label">Speaking</span>}
           {m.turn ? <span className="turn">turn {m.turn}</span> : null}
           {m.streaming && (
             <span className="typing">
@@ -463,30 +464,39 @@ function Stage(): JSX.Element | null {
   const bots = useStore((s) => s.bots)
   const status = useStore((s) => s.status)
   const msgs = useStore((s) => s.msgs.crew)
+  const demo = useStore(s => s.demo)
+  const available = useStore(s => !s.checking && !Object.values(s.busy).some(Boolean) && s.settings.voice.canSpeak && !s.settings.muted)
+  const crewSpeaking = useStore(s => s.speaker?.room === 'crew' ? s.speaker.botId : null)
   const crew = swarm?.running ? swarm.order.map((id) => bots.find((b) => b.id === id)!).filter(Boolean) : bots.filter((b) => b.inCrew)
   if (!crew.length) return null
   const turns = swarm ? (msgs ?? []).slice(swarm.from).filter((m) => m.role === 'bot' && m.turn) : []
   return (
     <div className="stage">
       <div className="queue">
-        {crew.map((b, i) => {
-          const st = status[b.id] ?? 'idle'
+        {crew.map(b => {
+          const st = crewSpeaking === b.id ? 'speaking' : swarm?.running ? status[b.id] ?? 'idle' : 'idle'
           const up = swarm?.running && swarm.order[swarm.current] === b.id
           return (
-            <div key={b.id} className={`seat ${st} ${up ? 'up' : ''}`} title={`${b.name}: ${st}`}>
-              <Cat look={b.look} size={26} speaking={st === 'speaking'} busy={st === 'thinking'} />
+            <div key={b.id} style={identity(b.id)} className={`seat ${st} ${up ? 'up' : ''}`} title={`${b.name}: ${st}`}>
+              <Cat look={b.look} size={29} mode="full" speaking={st === 'speaking'} busy={st === 'thinking'} />
               <span>{b.name}</span>
-              {i < crew.length - 1 && <em>→</em>}
             </div>
           )
         })}
+        {demo ? (
+          <button className="demo-btn" onClick={stop}>■ Stop demo</button>
+        ) : !swarm?.running && (
+          <button className="demo-btn" onClick={() => void demoCrew()} disabled={!available}
+            title="Hear the crew locally. Enable spoken replies in Settings to play.">▷ Voice demo</button>
+        )}
         {swarm?.running && (
           <span className="stage-info">
             {swarm.git ? 'Swarm' : 'Round-table'} · round {swarm.round}/{swarm.rounds} · turn {swarm.turn}
           </span>
         )}
       </div>
-      {turns.length > 0 && (
+      {demo && <div className="demo-line"><Bubble m={demo} room="crew" bot={bots.find(b => b.id === demo.botId)} /></div>}
+      {!demo && turns.length > 0 && (
         <div className="turnstrip">
           {turns.map((m) => {
             const b = bots.find((x) => x.id === m.botId)
@@ -556,9 +566,11 @@ function SelectChip<T extends string | number>({
 
 function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element {
   const bots = useStore((s) => s.bots)
-  const busy = useStore((s) => !!s.busy[room])
-  const anySpeaking = useStore((s) => Object.values(s.status).includes('speaking'))
+  const busy = useStore(s => Object.values(s.busy).some(Boolean))
+  const anySpeaking = useStore(s => !!s.speaker)
   const settings = useStore((s) => s.settings)
+  const checking = useStore(s => s.checking)
+  const accessError = useStore(s => s.accessError)
   const models = useStore((s) => s.probe?.models)
   const listening = useStore((s) => s.listening)
   const hearing = useStore((s) => s.hearing)
@@ -591,28 +603,37 @@ function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element 
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`
   }, [text])
 
-  const go = (): void => {
+  const go = async (): Promise<void> => {
     if (!text.trim() && !pending.length) return
-    send(text, room, pending.length ? { attachments: pending.map((p) => p.att), images: pending.flatMap((p) => (p.image ? [p.image] : [])) } : undefined)
-    setText('')
-    setPending(room, [])
+    const sent = await send(text, room, pending.length ? { attachments: pending.map((p) => p.att), images: pending.flatMap((p) => (p.image ? [p.image] : [])) } : undefined)
+    if (!sent) return
+    setText(current => current === text ? '' : current)
+    setPending(room, pendingOf(room).filter(file => !pending.includes(file)))
   }
 
+  const codex = settings.provider === 'codex'
+  const readOnly = codex && !settings.codexWrite
+  const swarm = settings.swarm && !readOnly
   const placeholder = hearing
     ? 'Got it, writing that down…'
     : listening
       ? 'Listening… just talk'
       : room === 'crew'
-        ? settings.swarm
+        ? swarm
           ? 'Give the crew a task…'
           : 'Ask the crew anything…'
         : `Talk to ${bot?.name ?? 'your bot'}…`
 
   const modelOpts = (models ?? [{ value: '', label: 'Default' }]).map((m) => ({ value: m.value, label: shortModel(m.label) }))
-  const modelChip = (
+  const modelChip = codex ? <span className="ctl">Codex CLI</span> : (
     <SelectChip title="The model bots use unless a bot has its own" value={settings.defaultModel} options={modelOpts} onPick={(v) => void setSettings({ defaultModel: v })} />
   )
-  const permChip = (
+  const permChip = codex ? (
+    <SelectChip title="Codex CLI sandbox. Commands run without interactive prompts."
+      value={settings.codexWrite ? 'write' : 'read'}
+      options={[{ value: 'read', label: 'Read only' }, { value: 'write', label: 'Workspace write' }]}
+      onPick={v => void setSettings({ codexWrite: v === 'write' })} />
+  ) : (
     <SelectChip
       title={MODES.find((m) => m.value === settings.permissionMode)?.hint ?? 'Permissions'}
       warn={settings.permissionMode === 'bypassPermissions'}
@@ -622,7 +643,7 @@ function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element 
     />
   )
   const roundsChip =
-    room === 'crew' && settings.swarm ? (
+    room === 'crew' && swarm ? (
       <SelectChip
         title="How many times around the crew"
         value={settings.rounds}
@@ -633,6 +654,8 @@ function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element 
 
   return (
     <div className={hero ? 'composer hero' : 'composer'} ref={box}>
+      {checking && <p className="dim" role="status">Checking {codex ? 'Codex CLI' : 'Claude Code'} access…</p>}
+      {accessError && <p role="alert">{accessError} <button className="link" onClick={() => set({ modal: { kind: 'settings' } })}>Settings</button></p>}
       {pending.length > 0 && <AttachmentChips list={pending.map((p) => p.att)} onRemove={(i) => setPending(room, pending.filter((_, k) => k !== i))} />}
       <div className={`inputbar ${listening ? 'listening' : ''}`}>
         <button className="attach" title="Attach files (or drop them on the chat, or paste)" onClick={() => picker.current?.click()}>
@@ -668,24 +691,23 @@ function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element 
             }
           }}
         />
-        <button className={`orb ${listening ? 'on' : ''} ${hearing ? 'hearing' : ''}`} title={listening ? 'Stop listening' : 'Talk'} onClick={() => toggleMic(room)}>
+        <button className={`orb ${listening ? 'on' : ''} ${hearing ? 'hearing' : ''}`} aria-label={anySpeaking ? 'Interrupt conversation' : listening ? 'Stop listening' : 'Talk'} title={anySpeaking ? 'Interrupt conversation' : listening ? 'Stop listening' : 'Talk'} onClick={() => toggleMic(room)}>
           <span className="orb-core" />
           <Reactor size={44} />
           <Icon d={ICON.mic} size={17} />
         </button>
-        {busy || anySpeaking ? (
+        {checking || busy || anySpeaking ? (
           <button
             className="send stop"
-            title="Stop"
-            onClick={() => {
-              if (busy) stop()
-              else stopSpeaking()
-            }}
+            aria-label="Stop conversation"
+            aria-keyshortcuts="Escape"
+            title="Stop conversation (Esc)"
+            onClick={stop}
           >
             ■
           </button>
         ) : (
-          <button className="send" title="Send" onClick={go} disabled={!text.trim() && !pending.length}>
+          <button className="send" title="Send" onClick={go} disabled={checking || (!text.trim() && !pending.length)}>
             ↑
           </button>
         )}
@@ -694,11 +716,11 @@ function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element 
       <div className="controls">
         <button
           className={settings.autoVoice ? 'ctl ic on' : 'ctl ic'}
-          title={settings.autoVoice ? 'Hands-free is on: the mic opens again after every answer' : 'Hands-free: the mic opens again after every answer'}
+          aria-pressed={settings.autoVoice} aria-label="Hands-free interruption" title={settings.autoVoice ? 'Hands-free is on. Speak over a bot to stop the conversation.' : 'Hands-free keeps the mic open. Speaking over a bot stops the conversation.'}
           onClick={() => {
             const on = !settings.autoVoice
             void setSettings({ autoVoice: on })
-            if (on && !get().listening) toggleMic(room)
+            if (on !== get().listening) toggleMic(room)
           }}
         >
           <Icon d={ICON.mic} size={13} />
@@ -706,7 +728,7 @@ function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element 
         </button>
         <button
           className={settings.muted ? 'ctl ic' : 'ctl ic on'}
-          title={settings.muted ? 'Voices are off' : 'Bots talk out loud'}
+          aria-label="Speak bot replies" aria-pressed={!settings.muted} title={settings.muted ? 'Voices are off' : 'Bots talk out loud'}
           onClick={() => {
             if (!settings.muted) stopSpeaking()
             void setSettings({ muted: !settings.muted })
@@ -716,8 +738,9 @@ function Composer({ hero, room }: { hero: boolean; room: string }): JSX.Element 
         </button>
         {room === 'crew' && (
           <button
-            className={settings.swarm ? 'ctl on hot' : 'ctl'}
-            title="Swarm: the crew builds it in turns, one git branch and pull request per turn. Off: they just talk it over."
+            disabled={readOnly}
+            className={swarm ? 'ctl on hot' : 'ctl'}
+            title={readOnly ? 'Choose Workspace write to enable Swarm.' : 'Swarm gives each bot a Git branch and pull request. Off means discussion only.'}
             onClick={() => void setSettings({ swarm: !settings.swarm })}
           >
             <i className="led" /> Swarm
@@ -755,6 +778,7 @@ const IDEAS = ['Build a one-page site for a product launch', 'Make a tiny browse
 /** One chat. `room` is fixed for a bot's own panel; the main chat follows the store's room. */
 export function Chat({ room: fixed }: { room?: string }): JSX.Element {
   const storeRoom = useStore((s) => s.room)
+  const activeId = useStore(s => s.speaker?.room === (fixed ?? s.room) ? s.speaker.botId : null)
   const room = fixed ?? storeRoom
   const bots = useStore((s) => s.bots)
   const msgs = useStore((s) => s.msgs[room]) ?? []
@@ -809,7 +833,8 @@ export function Chat({ room: fixed }: { room?: string }): JSX.Element {
           <Stage />
         ) : (
           bot && (
-            <div className="solo">
+            <div className="solo" style={identity(bot.id)}>
+              <Cat look={bot.look} size={36} speaking={activeId === bot.id} />
               <b>{bot.name}</b>
               <span>{bot.pronouns}</span>
               <small>{bot.task}</small>
@@ -826,8 +851,9 @@ export function Chat({ room: fixed }: { room?: string }): JSX.Element {
               {bots
                 .filter((b) => b.inCrew)
                 .map((b, i) => (
-                  <span key={b.id} style={{ animationDelay: `${i * 0.25}s` }}>
-                    <Cat look={b.look} size={104} mode="full" />
+                  <span key={b.id} style={{ ...identity(b.id), animationDelay: `${i * 0.25}s` }}>
+                    <Cat look={b.look} size={104} mode="full" speaking={activeId === b.id} />
+                    <b className="hero-name">{b.name}</b>
                   </span>
                 ))}
             </div>

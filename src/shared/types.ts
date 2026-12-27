@@ -1,6 +1,7 @@
 // Types shared by the main process, the preload bridge and the renderer.
 import type { AppInput, WebApp } from './apps'
 import type { Layout, SavedLayout } from './layouts'
+import type { voiceDefaults, VoicePaths } from './voice'
 import type { Recent } from './recents'
 
 // Every bot is Spike, the Glyphh cat, in black and white. The parts, the
@@ -87,7 +88,11 @@ export interface Bot {
 
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypassPermissions'
 
-export interface Settings {
+export type Provider = 'claude' | 'codex'
+
+export interface Settings extends Readonly<typeof voiceDefaults> {
+  provider: Provider
+  codexWrite: boolean
   defaultModel: string
   permissionMode: PermissionMode
   autoVoice: boolean
@@ -96,12 +101,12 @@ export interface Settings {
   rounds: number
   autoMergePRs: boolean
   pushPRs: boolean
-  ttsModel: string
   claudePath: string
 }
 
 export interface SettingsView extends Settings {
-  elevenKeySource: 'settings' | 'glyphh' | 'none'
+  voice: { paths: VoicePaths; canSpeak: boolean; canListen: boolean }
+  codexFound: string
   claudeFound: string
 }
 
@@ -146,6 +151,7 @@ export interface Attachment {
 }
 
 export interface RunParams {
+  provider: Provider
   runId: string
   prompt: string
   /** Images sent with the prompt as image content (base64, no data: prefix). */
@@ -250,6 +256,7 @@ export interface GlyphhBotApi {
     icon(domain: string): Promise<string | null>
   }
   agent: {
+    check(provider: Provider, model?: string): Promise<void>
     run(p: RunParams): Promise<RunResult>
     stop(runId: string): Promise<void>
     permission(id: string, decision: PermissionDecision): Promise<void>
@@ -264,12 +271,11 @@ export interface GlyphhBotApi {
   settings: {
     get(): Promise<SettingsView>
     set(patch: Partial<Settings>): Promise<SettingsView>
-    setElevenKey(key: string): Promise<SettingsView>
   }
   voice: {
     tts(text: string, voiceId: string): Promise<Uint8Array>
-    stt(audio: Uint8Array, mime: string): Promise<string>
-    voices(): Promise<Voice[]>
+    stt(samples: Float32Array): Promise<string>
+    choose(field: keyof VoicePaths | 'reset'): Promise<SettingsView>
   }
   ws: {
     current(): Promise<Workspace>
@@ -302,6 +308,7 @@ export interface GlyphhBotApi {
     remove(id: string): Promise<Recent[]>
   }
   git: {
+    cancelTurn(branch: string, base: string): Promise<void>
     beginTurn(branch: string): Promise<{ base: string; baseSha: string }>
     endTurn(p: {
       branch: string

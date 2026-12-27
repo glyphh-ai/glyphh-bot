@@ -19,10 +19,10 @@ import type {
 } from '../shared/types'
 import { ACCESSORIES, EXTRAS, EYES, HEADS, POSES, TAILS, normalizeLook } from '../shared/types'
 import { connectorDomain } from '../shared/connectors'
+import { denied } from './providers'
 import { load } from './store'
 
 type Sdk = typeof import('@anthropic-ai/claude-agent-sdk')
-type Query = ReturnType<Sdk['query']>
 
 let sdkPromise: Promise<Sdk> | null = null
 function sdk(): Promise<Sdk> {
@@ -46,8 +46,12 @@ export function env(): NodeJS.ProcessEnv {
 export function findClaude(): string {
   const set = load().settings.claudePath
   if (set && existsSync(set)) return set
+  return findCli('claude')
+}
+
+export function findCli(name: 'claude' | 'codex'): string {
   for (const dir of (env().PATH ?? '').split(':')) {
-    const p = join(dir, 'claude')
+    const p = join(dir, name)
     if (existsSync(p)) return p
   }
   return ''
@@ -196,7 +200,7 @@ export async function probe(cwd: string, force = false): Promise<Probe> {
 
 // ------------------------------------------------------------------ runs
 
-const runs = new Map<string, { q: Query; abort: AbortController }>()
+const runs = new Map<string, AbortController>()
 const waiting = new Map<string, (d: PermissionDecision) => void>()
 
 function describe(tool: string, input: Record<string, unknown>): string {
@@ -216,11 +220,21 @@ function describe(tool: string, input: Record<string, unknown>): string {
 }
 
 export async function run(wc: WebContents, p: RunParams): Promise<RunResult> {
+  const abort = new AbortController()
+  runs.set(p.runId, abort)
+  try {
+    return await runClaude(wc, p, abort)
+  } finally {
+    runs.delete(p.runId)
+  }
+}
+
+async function runClaude(wc: WebContents, p: RunParams, abort: AbortController): Promise<RunResult> {
   const { query } = await sdk()
+  if (abort.signal.aborted) return { text: '', error: 'stopped' }
   const send = (e: AgentEvent): void => {
     if (!wc.isDestroyed()) wc.send('agent:event', e)
   }
-  const abort = new AbortController()
   let finished: () => void = () => {}
   const done = new Promise<void>((r) => (finished = r))
 
@@ -268,7 +282,7 @@ export async function run(wc: WebContents, p: RunParams): Promise<RunResult> {
       permissionMode: p.permissionMode,
       allowDangerouslySkipPermissions: p.permissionMode === 'bypassPermissions',
       ...(p.model ? { model: p.model } : {}),
-      ...(p.resume ? { resume: p.resume } : {}),
+      ...(p.resume && !p.resume.startsWith('codex:') ? { resume: p.resume } : {}),
       ...(blocked.length ? { disallowedTools: blocked } : {}),
       canUseTool: async (tool, toolInput, opts) => {
         const id = `${p.runId}:${opts.toolUseID ?? Math.random().toString(36).slice(2)}`
@@ -299,7 +313,6 @@ export async function run(wc: WebContents, p: RunParams): Promise<RunResult> {
       }
     }
   })
-  runs.set(p.runId, { q, abort })
 
   const result: RunResult = { text: '' }
   let streamed = ''
@@ -362,8 +375,10 @@ export async function run(wc: WebContents, p: RunParams): Promise<RunResult> {
       } else if (m.type === 'result') {
         result.sessionId = m.session_id
         result.costUsd = m.total_cost_usd
-        if (m.subtype === 'success') result.text = m.result
-        else result.error = `Claude stopped: ${m.subtype.replace(/_/g, ' ')}`
+        if (m.subtype === 'success') {
+          if (m.is_error || denied(m.result)) result.error = m.result || 'Claude Code denied this request.'
+          else result.text = m.result
+        } else result.error = `Claude stopped: ${m.subtype.replace(/_/g, ' ')}`
         break
       }
     }
@@ -371,7 +386,6 @@ export async function run(wc: WebContents, p: RunParams): Promise<RunResult> {
     if (!abort.signal.aborted) result.error = (e as Error).message
   } finally {
     finished()
-    runs.delete(p.runId)
     try {
       q.close()
     } catch {
@@ -379,7 +393,7 @@ export async function run(wc: WebContents, p: RunParams): Promise<RunResult> {
     }
   }
   if (abort.signal.aborted && !result.text) result.error = 'stopped'
-  if (!result.text && !result.error) result.text = streamed
+  if (!result.text && !result.error) result.error = 'Claude Code stopped before finishing.'
   return result
 }
 
@@ -387,7 +401,7 @@ export function stop(runId: string): void {
   const r = runs.get(runId)
   if (!r) return
   for (const [id, resolve] of waiting) if (id.startsWith(runId + ':')) resolve('deny')
-  r.abort.abort()
+  r.abort()
 }
 
 export function stopAll(): void {
@@ -401,8 +415,7 @@ export function answerPermission(id: string, decision: PermissionDecision): void
 // ----------------------------------------------- a bot from a prompt
 
 /** Turns "a calm tester who roasts bugs" into a whole bot: name, voice, personality and cat. */
-export async function generateBot(prompt: string, voices: Voice[]): Promise<Partial<Bot>> {
-  const { query } = await sdk()
+export async function generateBot(prompt: string, voices: Voice[], generate?: (system: string, prompt: string) => Promise<string>): Promise<Partial<Bot>> {
   const voiceList = voices
     .slice(0, 40)
     .map((v) => `${v.id}: ${v.name} (${v.desc})`)
@@ -412,9 +425,15 @@ Reply with one JSON object and nothing else:
 {"name": short first name, "pronouns": "she/her" | "he/him" | "they/them" | a mix, "tagline": 2-5 plain words, "personality": 2 sentences on how they talk and act, "task": 1 sentence on their job in a crew that builds things, "voiceId": one id from the voice list that fits, "look": {"head": one of ${HEADS.join('|')}, "tail": one of ${TAILS.join('|')}, "eye": one of ${EYES.join('|')} (the expression), "extra": one of ${EXTRAS.join('|')}, "accessory": one of ${ACCESSORIES.join('|')}, "pose": one of ${POSES.join('|')}}}
 Voice list:
 ${voiceList || '(none: use "")'}`
-  let text = ''
+  const request = `Make a bot from this description: ${prompt}`
+  const text = await (generate ?? generateClaude)(system, request)
+  return parseBot(text, voices)
+}
+
+async function generateClaude(system: string, prompt: string): Promise<string> {
+  const { query } = await sdk()
   const q = query({
-    prompt: `Make a bot from this description: ${prompt}`,
+    prompt,
     options: {
       pathToClaudeCodeExecutable: findClaude(),
       env: env(),
@@ -429,9 +448,14 @@ ${voiceList || '(none: use "")'}`
   for await (const m of q) {
     if (m.type === 'result') {
       if (m.subtype !== 'success') throw new Error('Claude could not make that bot. Try again.')
-      text = m.result
+      if (m.is_error || denied(m.result)) throw new Error(m.result)
+      return m.result
     }
   }
+  throw new Error('Claude returned no bot.')
+}
+
+function parseBot(text: string, voices: Voice[]): Partial<Bot> {
   const json = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)
   const raw = JSON.parse(json) as Record<string, unknown>
   const voice = voices.find((v) => v.id === raw.voiceId)

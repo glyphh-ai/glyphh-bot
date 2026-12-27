@@ -56,19 +56,21 @@ export function StatusBar(): JSX.Element {
   const active = Object.values(status).filter((s) => s === 'thinking' || s === 'speaking').length
   return (
     <footer className="statusbar">
+      {settings.provider === 'codex' ? <span className="stat">Codex CLI {settings.codexFound ? '' : 'missing'}</span> :
       <span className={auth.loggedIn ? 'stat ok' : 'stat bad'}>
-        <i /> Claude {auth.loggedIn ? `connected${auth.subscriptionType ? ` · ${auth.subscriptionType}` : ''}` : 'not connected'}
-      </span>
-      <span className={settings.elevenKeySource === 'none' ? 'stat bad' : 'stat ok'}>
-        <i /> Voice {settings.elevenKeySource === 'none' ? 'no key' : settings.muted ? 'off' : 'on'}
+        <i /> Claude {auth.loggedIn ? `signed in${auth.subscriptionType ? ` · ${auth.subscriptionType}` : ''}` : 'not connected'}
+      </span>}
+      <span className={!settings.voice.canSpeak ? 'stat bad' : 'stat ok'}>
+        <i /> Voice {!settings.voice.canSpeak ? 'setup' : settings.muted ? 'off' : 'on'}
       </span>
       <span className={listening ? 'stat hot' : 'stat'}>
-        <i /> Mic {listening ? 'open' : 'off'}
+        <i /> Mic {!settings.voice.canListen ? 'setup' : listening ? 'open' : 'off'}
       </span>
+      {settings.provider === 'codex' ? <span className="stat">{settings.codexWrite ? 'Workspace write' : 'Read only'}</span> : <>
       <span className="stat">Connectors {connected ?? '-'}</span>
       <span className={settings.permissionMode === 'bypassPermissions' ? 'stat bad' : 'stat'}>
         Permissions {MODE[settings.permissionMode]}
-      </span>
+      </span></>}
       <span className="eq" aria-hidden>
         {Array.from({ length: 24 }, (_, i) => (
           <i key={i} style={{ animationDelay: `${(i * 137) % 900}ms` }} />

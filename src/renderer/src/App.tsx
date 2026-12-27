@@ -5,7 +5,7 @@ import logo from './assets/glyphh-logo-text-white.png'
 import { Cat } from './Cat'
 import { startCommandKey } from './CommandCenter'
 import { Desk } from './Desk'
-import { startEvents } from './engine'
+import { startEvents, stop } from './engine'
 import { StatusBar } from './Hud'
 import { LayoutManager } from './LayoutManager'
 import { Left } from './Left'
@@ -273,18 +273,28 @@ declare global {
 
 export function App(): JSX.Element {
   const ready = useStore((s) => s.ready)
-  const auth = useStore((s) => s.auth)
+  const needsClaude = useStore(s => s.settings.provider === 'claude' && !s.auth.loggedIn)
   const modal = useStore((s) => s.modal)
+  const speakerName = useStore(s => s.bots.find(b => b.id === s.speaker?.botId)?.name)
   const toastText = useStore((s) => s.toast)
   const home = useStore((s) => s.commandOpen)
 
   useEffect(() => {
     if (api.shot) window.__shot = store
     void boot()
+    const interrupt = (event: KeyboardEvent): void => {
+      const s = store.get()
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || s.modal || s.confirm || s.commandOpen) return
+      if (!s.checking && !Object.values(s.busy).some(Boolean)) return
+      event.preventDefault()
+      stop()
+    }
+    window.addEventListener('keydown', interrupt)
     const offAgent = startEvents()
     const offAuth = startAuthEvents()
     const offKey = startCommandKey()
     return () => {
+      window.removeEventListener('keydown', interrupt)
       offAgent()
       offAuth()
       offKey()
@@ -306,18 +316,19 @@ export function App(): JSX.Element {
         </button>
         <PanelButtons />
       </header>
+      <span className="sr-only" role="status" aria-atomic="true">{speakerName ? `${speakerName} speaking` : ''}</span>
       <main className="grid">
         <Left />
         <Desk />
       </main>
       <StatusBar />
-      {ready && !auth.loggedIn && <LoginGate />}
+      {ready && needsClaude && <LoginGate />}
       {modal?.kind === 'settings' && <SettingsModal />}
       {modal?.kind === 'bot' && <BotEditor bot={modal.bot} />}
       {modal?.kind === 'layouts' && <LayoutManager edit={modal.edit} fromScreen={modal.fromScreen} copy={modal.copy} back={modal.back} fresh={modal.fresh} />}
       <ConfirmModal />
       {toastText && (
-        <div className="toast" onClick={() => set({ toast: '' })}>
+        <div role="status" className="toast" onClick={() => set({ toast: '' })}>
           {toastText}
         </div>
       )}

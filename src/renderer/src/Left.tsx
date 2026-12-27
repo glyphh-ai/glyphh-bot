@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { connectorLabel } from '../../shared/connectors'
 import { botPanel } from '../../shared/layouts'
+import { identity } from './identity'
 import { Cat } from './Cat'
 import { Icon, ICON } from './Menu'
 import { api, browse, confirmAsk, openPanel, refreshProbe, set, toast, useStore } from './store'
@@ -34,7 +35,7 @@ export function ConnectorIcon({ name, domain, size = 20 }: { name: string; domai
   )
 }
 
-const STATUS_LABEL = { idle: '', thinking: 'working', speaking: 'talking', waiting: 'waiting' } as const
+const STATUS_LABEL = { idle: '', thinking: 'working', speaking: 'Speaking', waiting: 'waiting' } as const
 
 /** Show a room in the chat (putting the chat back if another panel fills the desk). */
 function goRoom(room: string): void {
@@ -68,7 +69,8 @@ function Bots(): JSX.Element {
       {bots.map((b) => {
         const st = status[b.id] ?? 'idle'
         return (
-          <div key={b.id} className={`bot ${room === b.id ? 'on' : ''} ${st}`} onClick={() => goRoom(b.id)}>
+          <div key={b.id} style={identity(b.id)} className={`bot member ${room === b.id ? 'on' : ''} ${st}`}>
+            <button className="member-open" onClick={() => goRoom(b.id)} aria-label={`Chat with ${b.name}`}>
             <span className="ava">
               <Cat look={b.look} size={44} speaking={st === 'speaking'} busy={st === 'thinking'} />
             </span>
@@ -78,6 +80,7 @@ function Bots(): JSX.Element {
               </b>
               <small>{STATUS_LABEL[st] || b.tagline}</small>
             </div>
+            </button>
             <div className="bot-actions">
               <button
                 className={b.inCrew ? 'pill on' : 'pill'}
@@ -134,6 +137,7 @@ function Connections(): JSX.Element {
 
   return (
     <div className="rail-scroll">
+      {settings.provider === 'codex' ? <p className="dim pad">Codex uses your local CLI login. Claude connectors are off.</p> : <>
       {!auth.loggedIn && (
         <>
           <div className="rail-label">Claude</div>
@@ -152,7 +156,7 @@ function Connections(): JSX.Element {
           {probing ? 'checking…' : 'refresh'}
         </button>
       </div>
-      {!probe && <p className="dim pad">{probing ? 'Asking Claude what is connected…' : 'Connect to Claude to see them.'}</p>}
+      {!probe && <p className="dim pad">{probing ? 'Asking Claude what is connected…' : auth.loggedIn ? 'Refresh to check access and load connectors.' : 'Connect to Claude to see them.'}</p>}
       {probe?.connectors.length === 0 && <p className="dim pad">No connectors yet.</p>}
       {probe?.connectors.map((c) => (
         <div key={c.name} className="conn" title={c.error ?? c.name}>
@@ -166,12 +170,14 @@ function Connections(): JSX.Element {
         + Add connectors
       </button>
 
-      <div className="rail-label">Voice</div>
-      <div className="conn">
-        <span className={`dot ${settings.elevenKeySource === 'none' ? 'bad' : 'ok'}`} />
-        <b>ElevenLabs</b>
-        <small>{settings.elevenKeySource === 'settings' ? 'your key' : settings.elevenKeySource === 'glyphh' ? 'glyphh server key' : 'no key'}</small>
-      </div>
+      </>}
+      <div className="rail-label">Local voice</div>
+      {([['faster-whisper', settings.voice.canListen], ['eSpeak NG', settings.voice.canSpeak]] as const).map(([name, ready]) => (
+        <div className="conn" key={name}>
+          <span className={`dot ${ready ? 'ok' : 'bad'}`} />
+          <b>{name}</b><small>{ready ? 'found' : 'setup'}</small>
+        </div>
+      ))}
       <button className="btn wide" onClick={() => set({ modal: { kind: 'settings' } })}>
         Voice settings
       </button>
@@ -181,6 +187,7 @@ function Connections(): JSX.Element {
 
 export function Left(): JSX.Element {
   const tab = useStore((s) => s.leftTab)
+  const provider = useStore(s => s.settings.provider)
   const auth = useStore((s) => s.auth)
   return (
     <aside className="rail left">
@@ -192,7 +199,7 @@ export function Left(): JSX.Element {
           className={tab === 'connections' ? 'on' : ''}
           onClick={() => {
             set({ leftTab: 'connections' })
-            if (!auth.loggedIn) toast('Connect to Claude to see your connectors.')
+            if (provider === 'claude' && !auth.loggedIn) toast('Connect to Claude to see your connectors.')
           }}
         >
           Connections
@@ -206,6 +213,7 @@ export function Left(): JSX.Element {
 
 /** The account button at the foot of the rail: its menu opens upward with the account, Settings, Switch account and Log out. */
 function Account(): JSX.Element {
+  const codex = useStore(s => s.settings.provider === 'codex')
   const auth = useStore((s) => s.auth)
   const loggingIn = useStore((s) => s.loggingIn)
   const [open, setOpen] = useState(false)
@@ -217,8 +225,8 @@ function Account(): JSX.Element {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [open])
-  const name = auth.email ?? 'Not connected'
-  const initial = (auth.email ?? '?').charAt(0).toUpperCase()
+  const name = codex ? 'Codex CLI' : auth.email ?? 'Not connected'
+  const initial = codex ? 'C' : (auth.email ?? '?').charAt(0).toUpperCase()
   const login = (): void => {
     setOpen(false)
     set({ loggingIn: true, authLog: [] })
@@ -234,8 +242,8 @@ function Account(): JSX.Element {
             <div>
               <b>{name}</b>
               <small>
-                {auth.loggedIn ? (auth.subscriptionType ? `${auth.subscriptionType} plan` : auth.authMethod ?? 'Claude') : 'Glyphh Bot uses your own Claude login'}
-                {auth.orgName ? ` · ${auth.orgName}` : ''}
+                {codex ? 'Using the local CLI login' : auth.loggedIn ? (auth.subscriptionType ? `${auth.subscriptionType} plan` : auth.authMethod ?? 'Claude') : 'Glyphh Bot uses your own Claude login'}
+                {!codex && auth.orgName ? ` · ${auth.orgName}` : ''}
               </small>
             </div>
           </div>
@@ -248,10 +256,10 @@ function Account(): JSX.Element {
           >
             <Icon d={ICON.settings} size={15} /> Settings
           </button>
-          <button onClick={login} disabled={loggingIn}>
+          {!codex && <button onClick={login} disabled={loggingIn}>
             <Icon d={ICON.refresh} size={15} /> {auth.loggedIn ? 'Switch account' : 'Connect to Claude'}
-          </button>
-          {auth.loggedIn && (
+          </button>}
+          {!codex && auth.loggedIn && (
             <button
               className="danger"
               onClick={async () => {
@@ -273,7 +281,7 @@ function Account(): JSX.Element {
       <button className={`acc-btn ${open ? 'on' : ''}`} title={name} onClick={() => setOpen(!open)}>
         <span className="acc-ava">{initial}</span>
         <span className="acc-name">{name}</span>
-        {auth.subscriptionType && <span className="plan">{auth.subscriptionType}</span>}
+        {!codex && auth.subscriptionType && <span className="plan">{auth.subscriptionType}</span>}
         <span className="acc-caret dim">▴</span>
       </button>
     </div>

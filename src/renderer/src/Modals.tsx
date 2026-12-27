@@ -5,7 +5,8 @@ import logo from './assets/glyphh-logo-text-white.png'
 import { PART_NAMES } from './catArt'
 import { LayoutSettings } from './LayoutManager'
 import { Cat, randomLook } from './Cat'
-import { api, confirmAsk, get, refreshProbe, set, setSettings, toast, uid, useStore, why } from './store'
+import { api, confirmAsk, get, set, setSettings, toast, uid, useStore, why } from './store'
+import { VoiceSettings } from './VoiceSettings'
 import { speak } from './voice'
 
 /** Follows `claude auth login` and notices when the person is signed in. */
@@ -14,8 +15,8 @@ export function startAuthEvents(): () => void {
     if (line === '__done__' || line === '__failed__') {
       const auth = await api.auth.status()
       set({ auth, loggingIn: false })
-      if (auth.loggedIn) void refreshProbe(true)
-      else if (line === '__failed__') toast('Claude sign-in did not finish. Try again.')
+      set({ probe: null, accessError: '' })
+      if (!auth.loggedIn && line === '__failed__') toast('Claude sign-in did not finish. Try again.')
       return
     }
     set((s) => ({ authLog: [...s.authLog.slice(-20), line] }))
@@ -25,7 +26,7 @@ export function startAuthEvents(): () => void {
     const auth = await api.auth.status()
     if (auth.loggedIn && auth.email !== get().auth.email) {
       set({ auth, loggingIn: false })
-      void refreshProbe(true)
+      set({ probe: null, accessError: '' })
     }
   }, 2500)
   return () => {
@@ -83,7 +84,7 @@ export function LoginGate(): JSX.Element {
           <img src={logo} alt="Glyphh" />
           <span>Bot</span>
         </h1>
-        <p className="sub">Your crew runs on your own Claude account. Connect it to start.</p>
+        <p className="sub">Use an existing Codex CLI login or connect Claude Code.</p>
         {auth.error && <p className="err">{auth.error}</p>}
         <button
           className="btn primary big"
@@ -95,6 +96,7 @@ export function LoginGate(): JSX.Element {
         >
           {loggingIn ? 'Waiting for Claude…' : 'Connect to Claude'}
         </button>
+        <button className="btn ghost" disabled={loggingIn} onClick={() => void setSettings({ provider: 'codex' })}>Use Codex CLI</button>
         <LoginSteps />
         <button className="link" onClick={async () => set({ auth: await api.auth.status() })}>
           I already signed in, check again
@@ -122,53 +124,27 @@ function Modal({ title, children, wide }: { title: string; children: React.React
 
 export function SettingsModal(): JSX.Element {
   const s = useStore((st) => st.settings)
-  const [key, setKey] = useState('')
   const [path, setPath] = useState(s.claudePath)
-
-  const saveKey = async (value: string): Promise<void> => {
-    set({ settings: await api.settings.setElevenKey(value) })
-    setKey('')
-    try {
-      set({ voices: await api.voice.voices() })
-      toast(value ? 'ElevenLabs key saved.' : 'Key removed.')
-    } catch (e) {
-      toast((e as Error).message)
-    }
-  }
 
   return (
     <Modal title="Settings">
       <div className="form">
-        <h3>Voice</h3>
+        <h3>AI provider</h3>
         <label>
-          ElevenLabs API key
-          <small>
-            {s.elevenKeySource === 'settings'
-              ? 'Using the key you saved here.'
-              : s.elevenKeySource === 'glyphh'
-                ? 'Using the key from glyphh/server/.env. Paste one here to use your own.'
-                : 'No key found. Bots stay quiet until you add one.'}
-          </small>
-          <div className="row">
-            <input type="password" value={key} placeholder="sk_…" onChange={(e) => setKey(e.target.value)} />
-            <button className="btn" disabled={!key.trim()} onClick={() => void saveKey(key)}>
-              Save
-            </button>
-            {s.elevenKeySource === 'settings' && (
-              <button className="btn ghost danger" onClick={() => void saveKey('')}>
-                Remove
-              </button>
-            )}
-          </div>
-        </label>
-        <label>
-          Voice model
-          <select value={s.ttsModel} onChange={(e) => void setSettings({ ttsModel: e.target.value })}>
-            <option value="eleven_flash_v2_5">Flash 2.5 (fastest)</option>
-            <option value="eleven_turbo_v2_5">Turbo 2.5</option>
-            <option value="eleven_multilingual_v2">Multilingual 2 (richest)</option>
+          Chats, Crew and bot creation
+          <select value={s.provider} onChange={e => void setSettings({ provider: e.target.value === 'codex' ? 'codex' : 'claude' })}>
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex CLI</option>
           </select>
+          <small>Each new task checks access with a short request that may count toward usage.</small>
         </label>
+        {s.provider === 'codex' && <label className="check">
+          <input type="checkbox" checked={s.codexWrite} onChange={e => void setSettings({ codexWrite: e.target.checked })} />
+          <span>Allow Codex to write in the workspace
+            <small>{s.codexFound || 'Codex CLI was not found on PATH.'} Uses the existing CLI login and default model. Commands run without interactive approval inside the selected sandbox.</small>
+          </span>
+        </label>}
+        <VoiceSettings />
 
         <h3>Layouts</h3>
         <small className="dim">Make, edit, rename and delete layouts, and pin the frame new panels go into. Put one on screen from the home screen.</small>
@@ -271,13 +247,10 @@ export function BotEditor({ bot }: { bot: Bot | null }): JSX.Element {
   const voices = useStore((s) => s.voices)
   const probe = useStore((s) => s.probe)
   const [b, setB] = useState<Bot>(() => bot ?? { ...BLANK, id: uid(), look: randomLook() })
+  const codex = useStore(s => s.settings.provider === 'codex')
   const [idea, setIdea] = useState('')
   const [making, setMaking] = useState(false)
   const look = (patch: Partial<Look>): void => setB((x) => ({ ...x, look: { ...x.look, ...patch } }))
-
-  useEffect(() => {
-    if (!b.voiceId && voices[0]) setB((x) => ({ ...x, voiceId: voices[0].id, voiceName: voices[0].name }))
-  }, [voices])
 
   const make = async (): Promise<void> => {
     if (!idea.trim()) return
@@ -323,7 +296,7 @@ export function BotEditor({ bot }: { bot: Bot | null }): JSX.Element {
 
         <div className="form">
           <label>
-            Describe your bot and Claude makes it
+            Describe your bot and {codex ? 'Codex' : 'Claude'} makes it
             <div className="row">
               <input
                 value={idea}
@@ -371,7 +344,7 @@ export function BotEditor({ bot }: { bot: Bot | null }): JSX.Element {
                     setB({ ...b, voiceId: e.target.value, voiceName: v?.name ?? '' })
                   }}
                 >
-                  {!voices.some((v) => v.id === b.voiceId) && <option value={b.voiceId}>{b.voiceName || 'Pick a voice'}</option>}
+                  <option value="">App default</option>
                   {voices.map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.name} {v.desc ? `(${v.desc})` : ''}
@@ -380,14 +353,13 @@ export function BotEditor({ bot }: { bot: Bot | null }): JSX.Element {
                 </select>
                 <button
                   className="btn ghost"
-                  disabled={!b.voiceId}
-                  onClick={() => void speak(`Hey, I'm ${b.name || 'your new bot'}. ${b.tagline}`, b.voiceId)}
+                  onClick={() => void speak(`Hey, I'm ${b.name || 'your new bot'}. ${b.tagline}`, b.voiceId, true)}
                 >
                   ▶
                 </button>
               </div>
             </label>
-            <label>
+            {!codex && <label>
               Model
               <select value={b.model} onChange={(e) => setB({ ...b, model: e.target.value })}>
                 {(probe?.models ?? [{ value: '', label: 'Default' }]).map((m) => (
@@ -396,7 +368,7 @@ export function BotEditor({ bot }: { bot: Bot | null }): JSX.Element {
                   </option>
                 ))}
               </select>
-            </label>
+            </label>}
           </div>
 
           <label>Look</label>
@@ -412,6 +384,7 @@ export function BotEditor({ bot }: { bot: Bot | null }): JSX.Element {
             ))}
           </div>
 
+          {!codex && <>
           <label>Connectors this bot can use</label>
           <div className="swatches">
             {connectors.length === 0 && <small className="dim">All of your Claude connectors.</small>}
@@ -420,7 +393,7 @@ export function BotEditor({ bot }: { bot: Bot | null }): JSX.Element {
                 {c.name.replace(/^claude\.ai /, '')}
               </button>
             ))}
-          </div>
+          </div></>}
 
           <div className="row end">
             {bot && (

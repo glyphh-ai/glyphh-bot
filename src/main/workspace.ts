@@ -239,6 +239,17 @@ export async function recover(): Promise<void> {
   await git(path, 'checkout', turn.base)
 }
 
+// A failed turn must never stage files or open a PR. Preserve any edits locally.
+export async function cancelTurn(branch: string, base: string): Promise<void> {
+  const { path } = await current()
+  const turn = JSON.parse(readFileSync(turnFile(path), 'utf8'))
+  if (turn.branch !== branch || turn.base !== base) throw new Error('Workspace changed during the turn.')
+  rmSync(turnFile(path), { force: true })
+  if (await git(path, 'rev-parse', '--abbrev-ref', 'HEAD') === branch) {
+    await git(path, 'checkout', base)
+  }
+}
+
 /** A bot's turn starts on a fresh branch off wherever the workspace is. */
 export async function beginTurn(name: string): Promise<{ base: string; baseSha: string }> {
   await recover()
